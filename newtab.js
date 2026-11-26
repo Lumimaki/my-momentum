@@ -1,4 +1,6 @@
 const STORAGE_KEY = 'stillpoint.dashboard';
+const STORAGE_FIELDS = ['name', 'focus', 'tasks', 'volume', 'mode', 'background'];
+const extensionStorage = typeof chrome !== 'undefined' ? chrome.storage?.local : undefined;
 const backgrounds = [
   'https://images.unsplash.com/photo-1470770841072-f978cf4d019e?auto=format&fit=crop&w=2400&q=85',
   'https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=2400&q=85',
@@ -43,7 +45,8 @@ const elements = {
   toast: document.querySelector('#toast')
 };
 
-let state = { name: '', focus: '', focusDate: '', tasks: [], volume: 38, mode: 'lofi', background: 0 };
+const state = { name: '', focus: '', tasks: [], volume: 38, background: 0 };
+let pendingTaskUpdate = Promise.resolve();
 let toastTimer;
 let audioContext;
 let masterGain;
@@ -64,25 +67,58 @@ function todayKey() {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-async function readState() {
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    const stored = await chrome.storage.local.get(STORAGE_KEY);
-    return stored[STORAGE_KEY] || {};
-  }
+function readLocalValue(key) {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    const value = localStorage.getItem(key);
+    return value === null ? undefined : JSON.parse(value);
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-async function saveState() {
-  const snapshot = { ...state };
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    await chrome.storage.local.set({ [STORAGE_KEY]: snapshot });
+async function readFields(fields) {
+  const keys = [STORAGE_KEY, ...fields.map((field) => `${STORAGE_KEY}.${field}`)];
+  const stored = extensionStorage
+    ? await extensionStorage.get(keys)
+    : Object.fromEntries(keys.map((key) => [key, readLocalValue(key)]));
+  const legacy = stored[STORAGE_KEY] || {};
+
+  // Read old saves without rewriting them while another tab may be editing.
+  return Object.fromEntries(fields.map((field) => {
+    const previous = field === 'focus' ? { text: legacy.focus, date: legacy.focusDate } : legacy[field];
+    return [field, stored[`${STORAGE_KEY}.${field}`] ?? previous];
+  }));
+}
+
+async function writeField(field, value) {
+  const key = `${STORAGE_KEY}.${field}`;
+  if (extensionStorage) {
+    await extensionStorage.set({ [key]: value });
     return;
   }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+function showSaveError() {
+  showToast('Could not save your changes.');
+}
+
+function updateTasks(change) {
+  async function applyChange() {
+    const { tasks } = await readFields(['tasks']);
+    const updated = change(Array.isArray(tasks) ? tasks : []);
+    await writeField('tasks', updated);
+    state.tasks = updated;
+    renderTasks();
+  }
+
+  // Serialize task edits within this tab and, with Web Locks, across tabs.
+  const update = pendingTaskUpdate.then(() => {
+    if (navigator.locks) return navigator.locks.request(`${STORAGE_KEY}.tasks`, applyChange);
+    return applyChange();
+  });
+  pendingTaskUpdate = update.catch(showSaveError);
+  return update;
 }
 
 function showToast(message) {
@@ -136,9 +172,8 @@ function renderTasks() {
     toggle.setAttribute('aria-label', task.done ? `Mark ${task.text} as not done` : `Complete ${task.text}`);
     toggle.textContent = '✓';
     toggle.addEventListener('click', () => {
-      task.done = !task.done;
-      void saveState();
-      renderTasks();
+      const done = !task.done;
+      void updateTasks((tasks) => tasks.map((item) => item.id === task.id ? { ...item, done } : item));
     });
     const text = document.createElement('span');
     text.className = 'task-text';
@@ -149,9 +184,7 @@ function renderTasks() {
     remove.setAttribute('aria-label', `Delete ${task.text}`);
     remove.textContent = '×';
     remove.addEventListener('click', () => {
-      state.tasks = state.tasks.filter((itemTask) => itemTask.id !== task.id);
-      void saveState();
-      renderTasks();
+      void updateTasks((tasks) => tasks.filter((item) => item.id !== task.id));
     });
     item.append(toggle, text, remove);
     elements.taskList.append(item);
@@ -452,14 +485,16 @@ async function playBowlChime() {
 }
 
 async function initialize() {
-  const stored = await readState();
-  state = { ...state, ...stored };
-  if (state.focusDate !== todayKey()) state.focus = '';
-  state.focusDate = todayKey();
-  state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
-  state.volume = Number.isFinite(Number(state.volume)) ? Number(state.volume) : 38;
-  state.background = Number.isInteger(state.background) ? state.background : 0;
-  selectedMode = soundNames[state.mode] ? state.mode : 'lofi';
+  const stored = await readFields(STORAGE_FIELDS).catch(() => {
+    showToast('Could not load your saved dashboard.');
+    return {};
+  });
+  state.name = stored.name ?? state.name;
+  state.focus = stored.focus?.date === todayKey() ? stored.focus.text ?? '' : '';
+  state.tasks = Array.isArray(stored.tasks) ? stored.tasks : state.tasks;
+  state.volume = Number.isFinite(Number(stored.volume)) ? Number(stored.volume) : state.volume;
+  state.background = Number.isInteger(stored.background) ? stored.background : state.background;
+  if (soundNames[stored.mode]) selectedMode = stored.mode;
   elements.name.value = state.name;
   elements.focusInput.value = state.focus;
   elements.volume.value = String(state.volume);
@@ -470,18 +505,19 @@ async function initialize() {
   applyBackground();
   updateSoundControls();
   window.setInterval(updateClock, 1000);
-  window.setInterval(() => {
-    state.background = (state.background + 1) % backgrounds.length;
-    applyBackground();
-    void saveState();
-  }, 60000);
-  await saveState();
+  window.setInterval(rotateBackground, 60000);
+}
+
+function rotateBackground() {
+  state.background = (state.background + 1) % backgrounds.length;
+  applyBackground();
+  void writeField('background', state.background).catch(showSaveError);
 }
 
 elements.name.addEventListener('input', () => {
   state.name = elements.name.value.trim();
   updateClock();
-  void saveState();
+  void writeField('name', state.name).catch(showSaveError);
 });
 
 elements.focusForm.addEventListener('submit', (event) => {
@@ -492,28 +528,28 @@ elements.focusForm.addEventListener('submit', (event) => {
     return;
   }
   state.focus = focus;
-  state.focusDate = todayKey();
   renderFocus();
-  void saveState();
-  showToast('Focus saved for today.');
+  void writeField('focus', { text: focus, date: todayKey() })
+    .then(() => showToast('Focus saved for today.'))
+    .catch(showSaveError);
 });
 
 elements.taskForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const text = elements.taskInput.value.trim();
   if (!text) return;
-  state.tasks.unshift({ id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`, text, done: false });
+  const task = { id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`, text, done: false };
   elements.taskInput.value = '';
-  renderTasks();
-  void saveState();
+  void updateTasks((tasks) => [task, ...tasks]).catch(() => {
+    if (!elements.taskInput.value) elements.taskInput.value = text;
+  });
 });
 
 document.querySelectorAll('.mode-button').forEach((button) => {
   button.addEventListener('click', () => {
     selectedMode = button.dataset.mode;
-    state.mode = selectedMode;
     updateSoundControls();
-    void saveState();
+    void writeField('mode', selectedMode).catch(showSaveError);
     if (isPlaying) void startSound();
   });
 });
@@ -526,14 +562,10 @@ elements.playButton.addEventListener('click', () => {
 elements.volume.addEventListener('input', () => {
   state.volume = Number(elements.volume.value);
   setVolume(state.volume);
-  void saveState();
+  void writeField('volume', state.volume).catch(showSaveError);
 });
 
-elements.backgroundButton.addEventListener('click', () => {
-  state.background = (state.background + 1) % backgrounds.length;
-  applyBackground();
-  void saveState();
-});
+elements.backgroundButton.addEventListener('click', rotateBackground);
 
 document.querySelectorAll('.duration-pill').forEach((button) => {
   button.addEventListener('click', () => {

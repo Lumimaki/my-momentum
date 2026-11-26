@@ -1,0 +1,18 @@
+# macOS metadata
+.DS_Store
+._*
+
+# Local editor settings and swap files
+/.vscode/
+/.idea/
+*.swp
+*.swo
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Chrome extension signing keys and packages
+*.pem
+*.crx
